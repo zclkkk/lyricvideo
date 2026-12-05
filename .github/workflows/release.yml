@@ -19,10 +19,21 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install . "pyinstaller>=6.14,<7"
       - run: python build_release.py
-      - name: Run the packaged program
-        shell: bash
+      - name: Render a short clip with the packaged program
+        shell: python {0}
         run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then dist/lyricvideo.exe --help; else dist/lyricvideo --help; fi
+          import os, subprocess, tempfile, wave
+          from pathlib import Path
+          from PIL import Image
+          program = Path("dist", "lyricvideo.exe" if os.name == "nt" else "lyricvideo").resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              work = Path(tmp)
+              with wave.open(str(work / "sample.wav"), "wb") as audio:
+                  audio.setparams((1, 2, 16000, 0, "NONE", ""))
+                  audio.writeframes(bytes(16000))
+              Image.new("RGB", (128, 128), "navy").save(work / "cover.png")
+              (work / "sample.lrc").write_text("[00:00.00]你好 Hello", encoding="utf-8")
+              subprocess.run([program, "sample.wav", "cover.png"], cwd=work, check=True)
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ runner.os }}
