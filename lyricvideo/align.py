@@ -58,9 +58,13 @@ def emissions(samples):
     session = ort.InferenceSession(str(model_path()), sess_options=opts,
                                    providers=["CPUExecutionProvider"])
     chunks = []
+    length = len(samples)
+    # A clip can stop mid-phrase. Give the last phoneme some right context,
+    # then keep only frames that correspond to the original recording.
+    samples = np.pad(samples, (0, 16000))
     # 20 ms per output frame, with context at both edges of each 12 s window.
-    for start in range(0, len(samples), 192000):
-        end = min(start + 192000, len(samples))
+    for start in range(0, length, 192000):
+        end = min(start + 192000, length)
         left, right = max(0, start - 32000), min(len(samples), end + 32000)
         clip = samples[left:right]
         clip = (clip - clip.mean()) / np.sqrt(clip.var() + 1e-7)
