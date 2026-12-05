@@ -19,9 +19,23 @@ STAMP = re.compile(r"\[(\d+):([0-5]?\d)(?:[.:](\d+))?\]")
 CREDIT = re.compile(
     r"^\s*(作词|作曲|编曲|制作人?|混音|录音|母带|和声编写|吉他|贝斯|鼓|统筹|出品|"
     r"词曲|词|曲|原唱|演唱|翻唱|监制|策划|封面|推广|发行|版权|制作统筹|"
+    r"(?:执行)?音乐(?:制作)?总监|灯光(?:设计)?总监|舞台(?:创意)?总监|"
+    r"(?:官方指定)?音乐合作伙伴|"
     r"lyrics(?: by)?|written by|compos(?:ed by|er)|arrang(?:ed by|er)|producer)\s*[:：]",
     re.I,
 )
+
+
+RIGHTS_NOTICE = re.compile(r"^[（(]?未经(?:著作权人|版权方|授权|许可).*(?:翻唱|翻录|使用|转载)")
+GLOSS = re.compile(r"(?<=[A-Za-z])[（(]([㐀-鿿][㐀-鿿 ，、！。？]{0,32})[)）]")
+
+
+def sung_line(text):
+    if CREDIT.match(text) or RIGHTS_NOTICE.match(text):
+        return ""
+    # NetEase sometimes appends a Chinese gloss directly to an English word.
+    # Keep standalone parentheticals and sung ad-libs.
+    return GLOSS.sub("", text).strip()
 
 
 def parse(text: str) -> Lyrics:
@@ -103,7 +117,7 @@ def fetch(title: str, source: str | None) -> Lyrics:
         print(f"网易云选曲：{choice['name']} · {singers}（{selected}）", flush=True)
     data = api("song/lyric", id=selected, lv=-1, tv=-1, yv=-1)
     lyrics = parse((data.get("lrc") or {}).get("lyric", ""))
-    lyrics.lines = [(t, s) for t, s in lyrics.lines if s and not CREDIT.match(s)]
+    lyrics.lines = [(t, clean) for t, s in lyrics.lines if (clean := sung_line(s))]
     if not lyrics.lines:
         raise ValueError(f"歌曲 {selected} 没有可用的逐行歌词，请指定 --lrc。")
     return lyrics

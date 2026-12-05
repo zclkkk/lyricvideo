@@ -1,224 +1,351 @@
+"""Typeset bilingual lyrics and render the cover-to-player transition."""
+
 import bisect
 import math
 import os
 import re
 import subprocess
 from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
 
+import cairo as C
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-W, H, FPS = 1920, 1080, 60
-SIZE = (W, H)
-FONT = Path(__file__).with_name("assets") / "NotoSansSC.ttf"
-RESAMPLE = Image.Resampling.LANCZOS
+from .scene import Artwork, H, W, ease, mask, mix, rounded, sat
 
-
-def ease(x):
-    x = max(0, min(1, x))
-    return x * x * (3 - 2 * x)
-
-
-@lru_cache(maxsize=48)
-def font(size, weight):
-    face = ImageFont.truetype(str(FONT), size)
-    face.set_variation_by_axes([weight])
-    return face
+FPS = 60
+ASSETS = Path(__file__).with_name("assets")
+cn = ASSETS / "HarmonyOS_SansSC_Bold.ttf"
+cmed = ASSETS / "HarmonyOS_SansSC_Medium.ttf"
+latin = ASSETS / "InterVariable.ttf"
+CJK = re.compile(r"[㐀-鿿぀-ヿ가-힣]")
 
 
-def wrap(text, face, width):
-    # Preserve word boundaries for Latin text; allow breaks between CJK characters.
-    units = re.findall(r"[A-Za-z0-9À-ɏ]+(?:['’\-][A-Za-z0-9À-ɏ]+)*|\s+|.", text)
-    lines, current = [], ""
-    for unit in units:
-        if current.strip() and face.getlength(current + unit) > width:
-            if unit in "，。！？、；：,.!?…）】”":
-                current += unit
-                continue
-            lines.append(current.rstrip())
-            current = ""
-        for letter in unit if face.getlength(unit) > width else [unit]:
-            if current and face.getlength(current + letter) > width:
-                lines.append(current.rstrip())
-                current = ""
-            current = (current + letter) if current else letter.lstrip()
-    return lines + ([current.rstrip()] if current.strip() else [])
+@lru_cache(64)
+def font(path, size, weight):
+    f = ImageFont.truetype(str(path), size)
+    if path == latin:
+        f.set_variation_by_axes([32, weight])
+    return f
 
 
-@lru_cache(maxsize=192)
-def lettering(lines, size, weight, blur=0):
-    face = font(size, weight)
-    pitch = round(size * 1.24)
-    width = math.ceil(max(face.getlength(line) for line in lines))
-    mask = Image.new("L", (max(1, width + 28), len(lines) * pitch + 28))
-    draw = ImageDraw.Draw(mask)
-    for i, line in enumerate(lines):
-        draw.text((14, 14 + i * pitch + pitch // 2), line, font=face, fill=255, anchor="lm",
-                  embedded_color=False)
-    return mask.filter(ImageFilter.GaussianBlur(blur)) if blur else mask
+class Text:
+    def __init__(self, lines, face, size, weight, leading=90):
+        f = font(face, size, weight)
+        self.width = math.ceil(max(f.getlength(s) for s in lines))
+        self.height = size + leading * (len(lines) - 1)
+        m = Image.new("L", (self.width + 44, self.height + 48))
+        draw = ImageDraw.Draw(m)
+        for k, s in enumerate(lines):
+            draw.text(
+                (18, 18 + size * (0.79 if face == latin else 0.86) + leading * k),
+                s,
+                font=f,
+                fill=255,
+                anchor="ls",
+            )
+        self.base = m
+        self.masks = {0: mask(m)}
+
+    def paint(self, c, x, y, z=1, lvl=0):
+        if lvl not in self.masks:
+            self.masks[lvl] = mask(
+                self.base.filter(
+                    ImageFilter.GaussianBlur([0, 0.6, 1.2, 2.0, 3.0, 4.3, 5.4][lvl])
+                )
+            )
+        c.save()
+        c.translate(x, y)
+        c.scale(z, z)
+        c.mask_surface(self.masks[lvl], -18, -18)
+        c.restore()
 
 
-def label(canvas, lines, x, y, size, weight, opacity=255, blur=0):
-    mask = lettering(tuple(lines), size, weight, blur)
-    if opacity < 255:
-        mask = mask.point([round(i * opacity / 255) for i in range(256)])
-    canvas.paste((255, 255, 255), (round(x) - 14, round(y) - 14), mask)
+def spacing(s):
+    s = re.sub(r"([A-Za-z0-9])(?=[\u3400-\u9fff])", r"\1 ", s)
+    return re.sub(r"([\u3400-\u9fff])(?=[A-Za-z0-9])", r"\1 ", s)
 
 
-def titles(frame, title, artist, x, y, width, size):
-    face = font(size, 740)
-    while size > 26 and face.getlength(title) > width * 1.85:
-        size -= 2
-        face = font(size, 740)
-    rows = wrap(title, face, width)
-    label(frame, rows, x, y, size, 740)
-    if artist.strip():
-        label(frame, wrap(artist, font(round(size * .53), 500), width),
-              x, y + len(rows) * round(size * 1.24) + 16, round(size * .53), 500, 205)
-
-
-def artwork(cover, title, artist):
-    with Image.open(cover) as im:
-        art = ImageOps.exif_transpose(im).convert("RGBA")
-    matte = Image.new("RGB", art.size, (43, 45, 54))
-    matte.paste(art, mask=art.getchannel("A"))
-    # A portrait keeps its full height; blend its left edge into a soft extension.
-    intro = ImageOps.fit(matte, SIZE).filter(ImageFilter.GaussianBlur(65))
-    panel_w = min(W, max(1, round(H * matte.width / matte.height)))
-    panel = ImageOps.fit(matte, (panel_w, H), method=RESAMPLE)
-    alpha = np.clip(np.arange(panel_w) / min(180, panel_w), 0, 1) if panel_w < W else np.ones(W)
-    alpha = Image.fromarray(np.uint8(alpha[None, :] * 255)).resize(panel.size)
-    intro.paste(panel, (W - panel_w, 0), alpha)
-    shade = (0.78 * (1 - np.linspace(0, 1, 384)) ** 1.3)[None, :]
-    shade = shade + 0.18 * np.linspace(0, 1, 216)[:, None] ** 2
-    intro.paste((15, 16, 20), (0, 0), Image.fromarray(np.uint8(shade * 255)).resize(SIZE))
-    titles(intro, title, artist, 132, 775, 1310, 86)
-
-    # Enlarge the low-frequency colors of the actual cover for the playback page.
-    palette = ImageOps.fit(matte, (144, 86)).filter(ImageFilter.GaussianBlur(15))
-    palette = Image.blend(palette, Image.new("RGB", palette.size, (27, 28, 36)), .57)
-    background = palette.resize((W + 120, H + 80), Image.Resampling.BICUBIC)
-    card = ImageOps.fit(matte, (548, 548), method=RESAMPLE)
-    rounded = Image.new("L", card.size)
-    ImageDraw.Draw(rounded).rounded_rectangle((0, 0, 547, 547), radius=23, fill=255)
-    shadow = Image.new("L", (640, 640))
-    ImageDraw.Draw(shadow).rounded_rectangle((44, 49, 592, 597), radius=25, fill=85)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(20))
-    return intro, background, card, rounded, shadow
+def make_caption(s):
+    s = spacing(s)
+    face = cn if CJK.search(s) else latin
+    size = 78 if face == cn else 80
+    width = 945
+    for pt in range(size, size - 9, -1):
+        if font(face, pt, 725).getlength(s) <= width:
+            return Text([s], face, pt, 725)
+    f = font(face, size, 725)
+    # Balance ordinary two-line captions, respecting whole Latin words.
+    breaks = [
+        j
+        for j in range(1, len(s))
+        if not (
+            s[j - 1].isascii()
+            and s[j].isascii()
+            and not (s[j - 1].isspace() or s[j].isspace())
+        )
+    ]
+    candidates = []
+    for j in breaks:
+        a, b = s[:j].strip(), s[j:].strip()
+        if a and b:
+            aw, bw = f.getlength(a), f.getlength(b)
+            if max(aw, bw) <= width:
+                candidates.append((abs(aw - bw), a, b))
+    if candidates:
+        _, a, b = min(candidates)
+        return Text([a, b], face, size, 725)
+    # Arbitrarily long lines and unbroken identifiers still fit the lyric column.
+    rows = []
+    while s:
+        lo, hi = 1, len(s)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if f.getlength(s[:mid]) <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        cut = lo
+        if cut < len(s) and s[cut - 1].isascii() and s[cut].isascii():
+            space = s.rfind(" ", 0, cut + 1)
+            if space > 0:
+                cut = space
+        rows.append(s[:cut].strip())
+        s = s[cut:].lstrip()
+    return Text(rows, face, size, 725)
 
 
 def cues(lines):
-    merged = {}
-    for t, text in lines:
-        if text:
-            if text not in merged.setdefault(t, []):
-                merged[t].append(text)
-        else:
-            merged.setdefault(t, [])
+    by_time = {}
+    for t, words in lines:
+        group = by_time.setdefault(t, [])
+        if words and words not in group:
+            group.append(words)
     result = []
-    if min(merged) > 0:
-        result.append((0.0, ""))
-    for t, words in sorted(merged.items()):
+    for t, texts in sorted(by_time.items()):
         if result and result[-1][1] and t - result[-1][0] > 12:
             result.append((result[-1][0] + 5, ""))
-        result.append((t, "  /  ".join(words)))
+        result.append((t, "  /  ".join(texts)))
     return result
 
 
-def envelope(samples):
-    # Five frequency bands provide a small meter reacting to the original audio.
-    hop = 320
-    padded = np.pad(samples, (0, 1024))
-    windows = np.lib.stride_tricks.sliding_window_view(padded, 1024)[::hop]
-    pieces = []
-    for i in range(0, len(windows), 1024):
-        spectrum = np.abs(np.fft.rfft(windows[i:i+1024] * np.hanning(1024)))
-        bands = [(3, 11), (11, 27), (27, 65), (65, 150), (150, 385)]
-        pieces.append(np.stack([spectrum[:, a:b].mean(axis=1) for a, b in bands], axis=1))
-    power = np.log1p(np.concatenate(pieces))
-    return np.clip(power / np.maximum(.1, np.percentile(power, 95, axis=0)), 0, 1)
+def meter_bands(ffmpeg, audio):
+    bands = []
+    for hz in (130, 320, 760, 1750, 4000):
+        filt = f"aformat=channel_layouts=mono,bandpass=f={hz}:t=o:w=1.2,aresample=12000"
+        raw = subprocess.check_output(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                str(audio),
+                "-map",
+                "0:a:0",
+                "-af",
+                filt,
+                "-f",
+                "f32le",
+                "-",
+            ]
+        )
+        samples = np.frombuffer(raw, dtype="<f4")
+        samples = np.pad(samples, (0, (-len(samples)) % 200))
+        rms = np.sqrt(np.mean(samples.reshape(-1, 200) ** 2, axis=1))
+        levels = np.minimum(1, (rms / max(np.percentile(rms, 97), 1e-8)) ** 0.78)
+        last = 0.0
+        for i, v in enumerate(levels):
+            last += (0.42 if v > last else 0.13) * (v - last)
+            levels[i] = last
+        bands.append(levels)
+    return bands
+
+
+def frames(cover, lines, title, performer, duration, bars):
+    artwork = Artwork(cover)
+    track = Text(
+        [title.replace("'", "’")], cn if CJK.search(title) else latin, 100, 735
+    )
+    artist = Text([performer], cmed if CJK.search(performer) else latin, 46, 500)
+    items = cues(lines)
+    times = [-10.0] + [t for t, words in items]
+    words = [None] + [make_caption(words) if words else None for t, words in items]
+    heights = [node.height if node else 48 for node in words]
+    centers = [0.0]
+    for a, b in pairwise(heights):
+        centers.append(centers[-1] + (a + b) / 2 + 49)
+    first = next(t for t, words in items if words)
+    intro_end = min(7.74, first, duration * 0.55)
+    intro_start = max(0, intro_end - 1.2)
+
+    def scroll(t, delay):
+        k = max(0, bisect.bisect_right(times, t + 0.11 - delay) - 1)
+        if not k:
+            return centers[0]
+        tspan = (
+            min(0.70, 0.85 * (times[k + 1] - times[k])) if k + 1 < len(times) else 0.7
+        )
+        u = sat((t - (times[k] - 0.11 + delay)) / tspan)
+        return mix(centers[k - 1], centers[k], 1 - (1 - u) ** 4 * (1 + 4 * u))
+
+    for i in range(math.ceil(duration * FPS)):
+        t = i / FPS
+        u = ease(intro_start, intro_end, t) if intro_end > 0 else 1.0
+        im = C.ImageSurface(C.FORMAT_RGB24, W, H)
+        c = C.Context(im)
+        x = 167 * u
+        y = 183 * u
+        w = mix(W, 548, u)
+        h = mix(H, 548, u)
+        artwork.paint(c, t, u, x, y, w, h)
+        inside = (0.76 + 0.24 * ease(0, 0.28, t)) * (1 - ease(0.025, 0.6, u))
+        if inside:
+            c.set_source_rgba(1, 1, 1, 0.99 * inside)
+            track.paint(
+                c,
+                x + 133 * w / W,
+                y + 804 * h / H,
+                min(mix(0.91, 0.55, u), w * 0.88 / max(track.width, 1)),
+            )
+            c.set_source_rgba(0.98, 0.98, 1, 0.9 * inside)
+            artist.paint(
+                c,
+                x + 135 * w / W,
+                y + 930 * h / H,
+                min(mix(0.93, 0.58, u), w * 0.88 / max(artist.width, 1)),
+            )
+        below = ease(0.44, 0.90, u)
+        if below:
+            c.set_source_rgba(1, 1, 1, 0.99 * below)
+            track.paint(c, x, y + h + 39, min(0.56, 548 / max(1, track.width)))
+            c.set_source_rgba(0.97, 0.97, 1, 0.78 * below)
+            artist.paint(c, x + 2, y + h + 115, min(0.72, 490 / max(artist.width, 1)))
+        vis = ease(0.85, 0.98, u)
+        if vis:
+            n = max(0, bisect.bisect_right(times, t) - 1)
+            xx = 859 + 42 * (1 - vis)
+            for k in range(max(0, n - 6), min(len(words), n + 7)):
+                node = words[k]
+                he = heights[k]
+                mid = 497 + centers[k] - scroll(t, min(0.055, 0.013 * abs(k - n)))
+                if mid + he / 2 < 64 or mid - he / 2 > 1004:
+                    continue
+                active = 1 if k == 0 else ease(times[k] - 0.09, times[k] + 0.17, t)
+                if k + 1 < len(times):
+                    active *= 1 - ease(times[k + 1] - 0.13, times[k + 1] + 0.23, t)
+                if node is None:
+                    if active > 0.001:
+                        for j in range(3):
+                            z = (1 + math.cos(t * 3.25 - j * 0.75)) * 0.5
+                            c.arc(xx + 11 + j * 32, mid, 9 + 2 * z, 0, math.tau)
+                            c.set_source_rgba(1, 1, 1, vis * active * (0.46 + 0.4 * z))
+                            c.fill()
+                    continue
+                dist = abs(mid - 497)
+                alpha = mix(max(0.26, 0.54 - 0.00036 * dist), 1, active) * vis
+                if n == 0:
+                    alpha *= 0.55 + 0.45 * ease(9.88, 10.19, t)
+                scale = mix(0.966, 1, active)
+                lvl = round(min(1, (1 - active) * (0.44 + dist / 1100)) * 6)
+                g = C.LinearGradient(0, 0, 0, H)
+                for yy, strength in (
+                    (0, 0),
+                    (76, 0),
+                    (186, 0.4),
+                    (310, 0.95),
+                    (400, 1),
+                    (650, 1),
+                    (844, 0.82),
+                    (956, 0.22),
+                    (1002, 0),
+                    (1080, 0),
+                ):
+                    g.add_color_stop_rgba(yy / H, 1, 1, 1, alpha * strength)
+                c.set_source(g)
+                node.paint(c, xx, mid - he * scale / 2, scale, lvl)
+            for j, b in enumerate(bars):
+                bh = 4 + 23 * b[min(i, len(b) - 1)]
+                rounded(c, x + w - 36 + j * 7, y + h + 130 - bh / 2, 4, bh, 2)
+                c.set_source_rgba(0.96, 0.96, 1, 0.68 * vis)
+                c.fill()
+
+        yield im
 
 
 def render(ffmpeg, audio, cover, samples, lines, title, artist, output):
-    intro, bg, card, rounded, shadow = artwork(cover, title, artist)
-    timeline = cues(lines)
-    times = [t for t, _ in timeline]
-    rows = [wrap(text, font(68, 740), 940) if text else [] for _, text in timeline]
-    heights = [max(1, len(row)) * 84 for row in rows]
-    positions = [0]
-    for height in heights[:-1]:
-        positions.append(positions[-1] + height + 38)
-    meter = envelope(samples)
     duration = len(samples) / 16000
-    first = next(t for t, words in timeline if words)
-    intro_end = min(7.74, first, duration * .55)
-    transition = min(1.20, intro_end)
-    # Compose shadow on the moving background separately to keep its transparency.
-    static = Image.new("RGBA", (660, 910))
-    static.paste(card, (46, 44), rounded)
-    titles(static, title, artist, 46, 618, 548, 53)
-    text_rows = wrap(title, font(53, 740), 548)
-    meter_y = min(1035, 139 + 618 + len(text_rows) * 66 + 35)
-    command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f",
-               "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{W}x{H}",
-               "-framerate", str(FPS), "-i", "-", "-i", str(audio), "-map", "0:v:0",
-               "-map", "1:a:0", "-map_metadata", "-1", "-metadata", f"title={title}",
-               "-metadata", f"artist={artist}", "-c:v", "libx264", "-preset", "veryfast",
-               "-threads", str(min(8, os.cpu_count() or 1)), "-crf", "18", "-pix_fmt", "yuv420p",
-               "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", str(output)]
+    bars = meter_bands(ffmpeg, audio)
     print(f"正在生成 1080p60 视频（{duration:.1f} 秒）…", flush=True)
-    process = subprocess.Popen(command, stdin=subprocess.PIPE)
+    command = [
+        ffmpeg,
+        "-nostdin",
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "bgr0",
+        "-s",
+        "1920x1080",
+        "-framerate",
+        "60",
+        "-i",
+        "pipe:0",
+        "-i",
+        str(audio),
+        "-map",
+        "0:v",
+        "-map",
+        "1:a:0",
+        "-vf",
+        "scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-threads:v",
+        str(min(8, os.cpu_count() or 1)),
+        "-preset",
+        "veryfast",
+        "-crf",
+        "17",
+        "-x264-params",
+        "aq-mode=3",
+        "-colorspace",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_range",
+        "tv",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "320k",
+        "-map_metadata",
+        "-1",
+        "-metadata",
+        f"title={title}",
+        "-metadata",
+        f"artist={artist}",
+        "-movflags",
+        "+faststart",
+        str(output),
+    ]
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE)
     try:
-        for n in range(math.ceil(duration * FPS)):
-            t = n / FPS
-            if t < intro_end - transition:
-                frame = intro
-            else:
-                left = round(60 + 53 * math.sin(t * .083))
-                top = round(40 + 35 * math.cos(t * .067))
-                frame = bg.crop((left, top, left + W, top + H))
-                frame.paste((0, 0, 0), (121, 144), shadow)
-                frame.paste(static, (121, 139), static)
-                draw = ImageDraw.Draw(frame)
-                for bar, value in enumerate(meter[min(int(t * 50), len(meter) - 1)]):
-                    h = 5 + round(19 * value)
-                    x = 677 + bar * 7
-                    draw.rounded_rectangle((x, meter_y - h // 2, x + 4, meter_y + h // 2),
-                                           radius=2, fill=(211, 213, 216))
-                active = max(0, bisect.bisect_right(times, t) - 1)
-                prev = max(0, active - 1)
-                interval = times[active+1] - times[active] if active+1 < len(times) else 1
-                progress = ease((t - times[active]) / min(.42, interval))
-                scroll = (1-progress) * positions[prev] + progress * positions[active]
-                for idx in range(max(0, active-6), min(len(rows), active+7)):
-                    y = 456 + positions[idx] - scroll
-                    if y < -heights[idx] or y > H:
-                        continue
-                    distance = abs(idx - (prev + (active-prev) * progress))
-                    opacity = round(245 * max(.11, 1 / (1 + 1.3 * distance)))
-                    opacity = round(opacity * max(0, 1 - (abs(y-456) / 620) ** 2))
-                    if rows[idx]:
-                        blur = round(min(5, distance * 1.35))
-                        size = 68 - round(min(4, distance * 1.75))
-                        label(frame, rows[idx], 860, y, size, 740, opacity, blur)
-                    else:
-                        for dot in range(3):
-                            x = 860 + 28 * dot
-                            pulse = (.72 + .28 * math.sin(t * 3 - dot * .8)) * opacity / 255
-                            under = frame.getpixel((x, max(0, min(H-1, round(y+42)))))
-                            color = tuple(round(a + (255-a) * pulse) for a in under)
-                            draw.ellipse((x, y+32, x+18, y+50), fill=color)
-                if t < intro_end:
-                    frame = Image.blend(intro, frame, ease((t-intro_end+transition)/transition))
-            process.stdin.write(frame.tobytes())
-            if n and n % (FPS * 20) == 0:
-                print(f"  {t:.0f} / {duration:.0f} 秒", flush=True)
-        process.stdin.close()
-        if process.wait():
+        for i, image in enumerate(frames(cover, lines, title, artist, duration, bars)):
+            proc.stdin.write(image.get_data())
+            if i and i % (FPS * 20) == 0:
+                print(f"  {i // FPS} / {duration:.0f} 秒", flush=True)
+        proc.stdin.close()
+        if proc.wait():
             raise RuntimeError("FFmpeg 编码失败。")
     finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        process.stdin.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        proc.stdin.close()
