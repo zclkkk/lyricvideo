@@ -83,6 +83,10 @@ def run(args):
 
 
 def main():
+    # Agents usually capture output through a pipe, including on Windows.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="将 WAV 和封面制作为 1080p 滚动歌词视频。")
     parser.add_argument("audio", type=Path, help="WAV 录音")
     parser.add_argument("cover", type=Path, help="PNG 或 JPEG 封面")
