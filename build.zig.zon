@@ -1,0 +1,28 @@
+.{
+    .name = .lyricvideo,
+    .version = "0.3.0",
+    .fingerprint = 0xb08f36186c5eca91,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .freetype = .{
+            .url = "https://github.com/freetype/freetype/archive/refs/tags/VER-2-13-3.tar.gz",
+            .hash = "N-V-__8AAKfbpwAXnUJ6TJEaqZGWgp6F_8OhiLErejRxQ7Y5",
+        },
+        .harfbuzz = .{
+            .url = "https://github.com/harfbuzz/harfbuzz/releases/download/10.2.0/harfbuzz-10.2.0.tar.xz",
+            .hash = "N-V-__8AAFCRvwUqbidRj8X0ElmVWUaMGRDXcFQHbhsfzreF",
+        },
+        .stb = .{
+            .url = "https://github.com/nothings/stb/archive/f58f558c120e9b32c217290b80bad1a0729fbb2c.tar.gz",
+            .hash = "N-V-__8AAO8tTgCt_BsRWWAOzMn22YW782XhFYHeSmI0BmOA",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "assets",
+        "README.md",
+        "SKILL.md",
+    },
+}

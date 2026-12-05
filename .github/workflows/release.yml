@@ -2,6 +2,8 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+
 permissions:
   contents: read
 
@@ -10,41 +12,109 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-2022]
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+            zig_target: x86_64-linux-gnu.2.28
+          - os: windows-2022
+            platform: windows
+            zig_target: x86_64-windows-gnu
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Cairo build headers
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y libcairo2-dev pkg-config
-      - run: python -m pip install . "pyinstaller>=6.14,<7"
-      - run: python build_release.py
-      - name: Render a short clip with the packaged program
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Run unit tests
+        run: zig build test
+      - name: Build release executable (${{ matrix.zig_target }})
+        run: zig build -Dtarget=${{ matrix.zig_target }} -Doptimize=fast
+      - name: Install standalone FFmpeg package
+        run: python -m pip install "imageio-ffmpeg>=0.6,<1"
+      - name: Assemble release ZIP and run smoke test
         shell: python {0}
+        env:
+          PLATFORM_NAME: ${{ matrix.platform }}
         run: |
-          import os, subprocess, tempfile, wave
+          import os, shutil, stat, struct, subprocess, tempfile, urllib.request, wave, zipfile, zlib
           from pathlib import Path
-          from PIL import Image
-          program = Path("dist", "lyricvideo.exe" if os.name == "nt" else "lyricvideo").resolve()
+          import imageio_ffmpeg
+
+          is_win = PLATFORM_NAME == "windows"
+          exe_name = "lyricvideo.exe" if is_win else "lyricvideo"
+          ff_name = "ffmpeg.exe" if is_win else "ffmpeg"
+          ort_name = "onnxruntime.dll" if is_win else "libonnxruntime.so"
+          ort_entry = (
+              "runtimes/win-x64/native/onnxruntime.dll"
+              if is_win
+              else "runtimes/linux-x64/native/libonnxruntime.so"
+          )
+          ort_url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.1/microsoft.ml.onnxruntime.1.20.1.nupkg"
+
+          stage = Path("dist") / PLATFORM_NAME
+          lib_dir = stage / "lib"
+          lib_dir.mkdir(parents=True, exist_ok=True)
+
+          shutil.copy2(Path("zig-out", "bin", exe_name), stage / exe_name)
+          shutil.copy2(Path("SKILL.md"), stage / "SKILL.md")
+          shutil.copy2(Path(imageio_ffmpeg.get_ffmpeg_exe()), lib_dir / ff_name)
+
+          with tempfile.NamedTemporaryFile(suffix=".nupkg", delete=False) as tmp_pkg:
+              nupkg_path = Path(tmp_pkg.name)
+          req = urllib.request.Request(ort_url, headers={"User-Agent": "Mozilla/5.0"})
+          with urllib.request.urlopen(req, timeout=90) as resp, nupkg_path.open("wb") as dst:
+              shutil.copyfileobj(resp, dst)
+          with zipfile.ZipFile(nupkg_path) as zf:
+              (lib_dir / ort_name).write_bytes(zf.read(ort_entry))
+          nupkg_path.unlink(missing_ok=True)
+
+          if not is_win:
+              for p in (stage / exe_name, lib_dir / ff_name, lib_dir / ort_name):
+                  p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+          dist_dir = Path("dist")
+          archive = dist_dir / f"lyricvideo-{PLATFORM_NAME}-x86_64.zip"
+          with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
+              for path in sorted(stage.rglob("*")):
+                  if path.is_file():
+                      bundle.write(path, path.relative_to(stage).as_posix())
+
+          # End-to-end smoke test from extracted ZIP in a clean temporary directory
           with tempfile.TemporaryDirectory() as tmp:
               work = Path(tmp)
+              bundle_dir = work / "bundle"
+              with zipfile.ZipFile(archive) as zf:
+                  zf.extractall(bundle_dir)
+              program = bundle_dir / exe_name
+              if not is_win:
+                  program.chmod(0o755)
+                  (bundle_dir / "lib" / ff_name).chmod(0o755)
+
               with wave.open(str(work / "sample.wav"), "wb") as audio:
                   audio.setparams((1, 2, 16000, 0, "NONE", ""))
-                  audio.writeframes(bytes(16000))
-              Image.new("RGB", (128, 128), "navy").save(work / "cover.png")
-              (work / "sample.lrc").write_text("[00:00.00]你好 Hello", encoding="utf-8")
-              subprocess.run([program, "sample.wav", "cover.png"], cwd=work, check=True)
+                  audio.writeframes(bytes(16000 * 2))
+
+              w, h = 128, 128
+              raw = b"".join(b"\x00" + bytes([30, 60, 140]) * w for _ in range(h))
+              def chunk(t, d):
+                  return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+              (work / "cover.png").write_bytes(png)
+              (work / "sample.lrc").write_text("[00:00.20]<00:00.20>你好 <00:00.60>Hello<00:00.95>\n[00:00.20]双语副行测试\n", encoding="utf-8")
+              subprocess.run([str(program), "sample.wav", "cover.png"], cwd=work, check=True)
+              assert (work / "sample.mp4").is_file()
       - uses: actions/upload-artifact@v4
         with:
-          name: package-${{ runner.os }}
+          name: package-${{ matrix.platform }}
           path: dist/*.zip
           compression-level: 0
 
   publish:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -58,4 +128,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "下载对应系统的 ZIP，解压后把文件夹交给 agent。每个压缩包里都有独立的 SKILL.md 和可执行文件。"
+          gh release create "$GITHUB_REF_NAME" release/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "下载对应系统的 ZIP，解压后把整个文件夹交给 agent。每个压缩包里都包含原生可执行文件、配套库和独立的 SKILL.md。"

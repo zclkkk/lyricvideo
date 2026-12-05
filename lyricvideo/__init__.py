@@ -1,1 +1,0 @@
-"""Render scrolling lyrics videos."""
